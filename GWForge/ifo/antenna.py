@@ -92,8 +92,10 @@ def antenna_response(
         Detector whose geometry is used. For ET this is one triangle arm; the
         three arms are separate ``Interferometer`` objects with their own
         vertices, so their responses differ correctly.
-    ra, dec : float
-        Sky position in radians.
+    ra, dec : float or array_like
+        Sky position in radians. Arrays must broadcast against ``frequencies``
+        (e.g. shape ``(N, 1)`` for ``N`` positions); the outputs then have the
+        broadcast shape.
     geocent_time : float
         GPS time of coalescence at the geocentre.
     psi : float
@@ -138,11 +140,11 @@ def antenna_response(
             times_to_coalescence, dtype=float
         )
     else:
-        gmst = numpy.full(len(frequencies), greenwich_mean_sidereal_time(geocent_time))
+        gmst = numpy.full(numpy.shape(frequencies), greenwich_mean_sidereal_time(geocent_time))
 
     gmst = numpy.mod(gmst, 2.0 * numpy.pi)
     theta, phi = ra_dec_to_theta_phi(ra, dec, gmst)
-    theta = numpy.broadcast_to(theta, numpy.shape(phi))
+    theta, phi = numpy.broadcast_arrays(theta, phi)
     cos_phi, sin_phi = numpy.cos(phi), numpy.sin(phi)
     cos_theta, sin_theta = numpy.cos(theta), numpy.sin(theta)
 
@@ -152,22 +154,29 @@ def antenna_response(
     n = -u * numpy.cos(psi) + v * numpy.sin(psi)
     omega = numpy.array([sin_theta * cos_phi, sin_theta * sin_phi, cos_theta])
 
-    cross_term = numpy.einsum("ik,jk->ijk", m, n)
-    polarization_plus = numpy.einsum("ik,jk->ijk", m, m) - numpy.einsum(
-        "ik,jk->ijk", n, n
+    cross_term = numpy.einsum("i...,j...->ij...", m, n)
+    polarization_plus = numpy.einsum("i...,j...->ij...", m, m) - numpy.einsum(
+        "i...,j...->ij...", n, n
     )
-    polarization_cross = cross_term + numpy.transpose(cross_term, axes=(1, 0, 2))
+    polarization_cross = cross_term + numpy.swapaxes(cross_term, 0, 1)
+
+    def along(vector):
+        """Component of the propagation direction along a fixed vector."""
+        if omega.ndim > 2:
+            # several sky positions: einsum is ten times faster than dot on the transposed view
+            return numpy.einsum("i...,i->...", omega, vector)
+        return numpy.dot(omega.T, vector)
 
     if finite_size:
         arm_xx, arm_yy = _arm_outer_products(interferometer)
-        plus_xx = numpy.einsum("ij,ijk->k", arm_xx, polarization_plus)
-        plus_yy = numpy.einsum("ij,ijk->k", arm_yy, polarization_plus)
-        cross_xx = numpy.einsum("ij,ijk->k", arm_xx, polarization_cross)
-        cross_yy = numpy.einsum("ij,ijk->k", arm_yy, polarization_cross)
+        plus_xx = numpy.einsum("ij,ij...->...", arm_xx, polarization_plus)
+        plus_yy = numpy.einsum("ij,ij...->...", arm_yy, polarization_plus)
+        cross_xx = numpy.einsum("ij,ij...->...", arm_xx, polarization_cross)
+        cross_yy = numpy.einsum("ij,ij...->...", arm_yy, polarization_cross)
 
         # cos(angle) between each arm and the propagation direction.
-        projection_x = -numpy.dot(omega.T, interferometer.geometry.x)
-        projection_y = -numpy.dot(omega.T, interferometer.geometry.y)
+        projection_x = -along(interferometer.geometry.x)
+        projection_y = -along(interferometer.geometry.y)
         arm_length_in_wavelengths = (
             frequencies * interferometer.geometry.length * 1e3 / C_SI
         )
@@ -178,12 +187,12 @@ def antenna_response(
         response_cross = cross_xx * transfer_x - cross_yy * transfer_y
     else:
         detector_tensor = interferometer.geometry.detector_tensor
-        response_plus = numpy.einsum("ij,ijk->k", detector_tensor, polarization_plus)
-        response_cross = numpy.einsum("ij,ijk->k", detector_tensor, polarization_cross)
+        response_plus = numpy.einsum("ij,ij...->...", detector_tensor, polarization_plus)
+        response_cross = numpy.einsum("ij,ij...->...", detector_tensor, polarization_cross)
 
     vertex = interferometer.geometry.vertex
-    if earth_rotation:
-        vertex_delay = -numpy.dot(omega.T, vertex) / C_SI
+    if earth_rotation or omega.ndim > 2:
+        vertex_delay = -along(vertex) / C_SI
     else:
         # Every column of omega is the same here, so the (len(frequencies), 3) @ (3,)
         # product would compute one value len(frequencies) times over just to keep the
